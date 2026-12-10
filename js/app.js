@@ -500,7 +500,7 @@
   async function pgBases(pg) {
     const up = el('div', { class: 'panel', style: 'margin-bottom:14px' });
     up.innerHTML = '<h3 style="text-align:left">Enviar bases do Frota Legal</h3>' +
-      '<div style="font-size:13px;color:#4a5662;margin-bottom:10px;line-height:1.5">Selecione os arquivos <b>Prontuário de Condutores</b> exportados do Frota Legal (o ideal é <b>DPO e SDPO juntos</b>). O painel identifica o ambiente pelo próprio arquivo, substitui a foto atual e acumula as ocorrências e o histórico de faixas. Arquivos antigos também podem ser enviados — são processados em ordem de data de geração.</div>' +
+      '<div style="font-size:13px;color:#4a5662;margin-bottom:10px;line-height:1.5">Selecione os arquivos <b>Prontuário de Condutores</b> exportados do Frota Legal (o ideal é <b>DPO e SDPO juntos</b>). O painel identifica o ambiente pelo próprio arquivo, substitui a foto atual e acumula as ocorrências e o histórico de faixas. Arquivos antigos também podem ser enviados — são processados em ordem de data de geração. Também aceita o relatório <b>Ocorrência</b> (histórico completo), que atualiza todo o histórico de ocorrências e tira as expurgadas.</div>' +
       '<label class="drop" id="bDrop"><input type="file" id="bFile" accept=".xlsx" multiple class="hidden"><b>Clique para escolher</b> ou arraste os arquivos .xlsx aqui</label>' +
       '<div id="bPrev"></div>';
     pg.appendChild(up);
@@ -531,6 +531,7 @@
       if (!lidos.length) return;
       const linhas = plano.map(p => {
         const ds = p.f.ocorrencias.map(o => o.data).sort();
+        if (p.historico) return { arquivo: p.f.arquivo, amb: 'Histórico de ocorrências (DPO + SDPO)', gerado: p.f.gerado.toISOString(), cond: '—', oc: p.f.ocorrencias.length, per: ds.length ? dBR(ds[0]) + ' a ' + dBR(ds[ds.length - 1]) : '—', sit: 'OK', ign: 0 };
         return { arquivo: p.f.arquivo, amb: p.preSplit ? 'DPO + SDPO (reclassifica)' : p.f.amb, gerado: p.f.gerado.toISOString(), cond: p.f.condutores.length, oc: p.f.ocorrencias.length, per: ds.length ? dBR(ds[0]) + ' a ' + dBR(ds[ds.length - 1]) : '—', sit: p.velho ? '<span style="color:var(--vermelho)">Já carregada (ou mais antiga que a atual) — será ignorada</span>' : 'OK', ign: p.f.ignorados.length };
       });
       prev.appendChild(el('h3', { style: 'text-align:left;margin-top:16px' }, 'Conferência antes de publicar'));
@@ -540,7 +541,11 @@
       if (novas.length) avisos.push('<b>Filial nova:</b> ' + novas.map(esc).join(', ') + '. Ela entra automaticamente para quem tem acesso a "Todas as filiais". Confira se não é um cadastro de teste.');
       const ign = lidos.reduce((s, l) => s + l.ignorados.length, 0);
       if (ign) avisos.push(ign + ' cadastro(s) de teste (matrícula "teste") ignorado(s), com as ocorrências deles.');
-      const ambsLote = new Set(plano.filter(p => !p.preSplit && !p.velho).map(p => p.f.amb));
+      plano.filter(p => p.historico).forEach(p => { const c = p.f.cont, ds = p.f.ocorrencias.map(o => o.data).sort();
+        avisos.push('<b>Histórico completo de ocorrências:</b> substitui todas as ocorrências do painel de ' + dBR(ds[0]) + ' a ' + dBR(ds[ds.length - 1]) + ' (DPO e SDPO). Entram ' + n0(p.f.ocorrencias.length) + ' ocorrências — ' + n0(c.vencidas) + ' delas "mensal vencida"/baixadas, com peso 0. Ficam de fora ' + n0(c.inativas) + ' inativadas, ' + n0(c.expurgadas) + ' expurgadas' + (c.testes ? ' e ' + n0(c.testes) + ' de teste' : '') + '. A filial de cada ocorrência vem do cadastro do condutor no painel; as de condutores que foram do DPO para o SDPO entram como vencidas.'); });
+      const expD = lidos.reduce((s, l) => s + (l.expurgadas || 0), 0);
+      if (expD) avisos.push(n0(expD) + ' ocorrência(s) expurgada(s) no Frota Legal (com justificativa) ficaram de fora.');
+      const ambsLote = new Set(plano.filter(p => !p.preSplit && !p.velho && !p.historico).map(p => p.f.amb));
       if (ambsLote.size === 1 && IDX && Object.keys(IDX.amb).length > 1) avisos.push('Só foi enviada a base <b>' + [...ambsLote][0] + '</b>. A outra continua com a data anterior.');
       if (plano.some(p => p.preSplit)) avisos.push('Há base(s) anterior(es) à separação DPO/SDPO: cada condutor é colocado no ambiente em que aparece nas bases mais recentes; quem já saiu é classificado pelo cargo (Vendedor/Coordenador de Operações/Administrativo → SDPO; demais → DPO).');
       avisos.forEach(a => prev.appendChild(el('div', { class: 'aviso' }, a)));

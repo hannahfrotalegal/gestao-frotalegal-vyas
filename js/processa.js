@@ -44,6 +44,10 @@
   // ---------------------------------------------------------------- leitura do Excel
   function lerPlanilha(buf, nomeArquivo, XLSX) {
     const wb = XLSX.read(buf, { type: 'array' });
+    { // relatório "Ocorrência" do Frota Legal (histórico completo, uma linha por ocorrência)
+      const h0 = (XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null, sheetRows: 1 })[0] || []).map(v => String(v == null ? '' : v).trim().toLowerCase());
+      if (h0.includes('condutornome') && h0.includes('expurgada')) return lerHistorico(wb, nomeArquivo, XLSX);
+    }
     const aba = n => wb.SheetNames.find(s => norm(s).startsWith(n));
     const nPront = aba('PRONTUARIO'), nOc = aba('OCORRENCIAS');
     if (!nPront) throw new Error('aba "Prontuário do Condutores" não encontrada');
@@ -91,7 +95,7 @@
       condutores.push(c);
     }
 
-    const ocorrencias = [];
+    const ocorrencias = []; let expurgadas = 0;
     if (nOc) {
       const O = XLSX.utils.sheet_to_json(wb.Sheets[nOc], { header: 1, raw: true, defval: null });
       const oh = O[0] || []; const oc = n => oh.findIndex(v => norm(v) === norm(n));
@@ -100,6 +104,8 @@
       for (const r of O.slice(1)) {
         if (!r || !txt(r[K.nome])) continue;
         if (ign.has(norm(r[K.nome]))) continue;
+        const just = norm(r[K.just]);
+        if (just && !/MENSAL VENCIDA/.test(just)) { expurgadas++; continue; } // expurgada no Frota Legal
         const d = serialParaDate(r[K.data]); if (!d) continue;
         ocorrencias.push({
           nome: txt(r[K.nome]), tipo: txt(r[K.tipo]), oc: txt(r[K.oc]), data: iso(d), peso: num(r[K.peso]),
@@ -107,7 +113,38 @@
         });
       }
     }
-    return { arquivo: nomeArquivo, rotulo, amb, gerado, condutores, ocorrencias, ignorados };
+    return { arquivo: nomeArquivo, rotulo, amb, gerado, condutores, ocorrencias, ignorados, expurgadas };
+  }
+
+  /* Relatório "Ocorrência" (histórico completo). Não traz filial: ela vem do que o painel já conhece do condutor.
+   * cliente "sdpogvyas" = SDPO, "gvias" = DPO. Inativadas e expurgadas não entram; "mensal vencida" e baixadas entram com peso 0. */
+  function lerHistorico(wb, nomeArquivo, XLSX) {
+    const L = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null });
+    const h = (L[0] || []).map(v => String(v == null ? '' : v).trim().toLowerCase());
+    const c = n => h.indexOf(n);
+    const C = { obsv: c('observacao'), cli: c('cliente'), nome: c('condutornome'), grupo: c('gruponome'), tipo: c('tipoocorrencia'), peso: c('peso'), data: c('data'), exp: c('expurgada'), obs: c('observacaoexpurgo'), inat: c('inativo'), baixa: c('baixada'), cad: c('datacadastro') };
+    for (const k of ['cli', 'nome', 'tipo', 'peso', 'data', 'exp', 'inat']) if (C[k] < 0) throw new Error('coluna "' + k + '" não encontrada no relatório de ocorrências');
+    const sim = v => v === true || /^(TRUE|VERDADEIRO|SIM|1)$/.test(norm(v));
+    const dia = v => { const m = String(v == null ? '' : v).match(/^(\d{4})[\/-](\d{2})[\/-](\d{2})/); return m ? m[1] + '-' + m[2] + '-' + m[3] : iso(serialParaDate(v)); };
+    const peso = v => typeof v === 'number' ? v : (/^\d+([.,]\d+)?$/.test(String(v).trim()) ? parseFloat(String(v).replace(',', '.')) : 0);
+    const cont = { inativas: 0, expurgadas: 0, vencidas: 0, testes: 0 };
+    const ocorrencias = []; let ger = '';
+    for (const r of L.slice(1)) {
+      if (!r || !txt(r[C.nome])) continue;
+      const d = dia(r[C.data]); if (!d) continue;
+      // cadastros/lançamentos de teste
+      if (/\bTESTE\b/.test(norm(r[C.nome])) || (C.obsv >= 0 && /^TES(TE)?$/.test(norm(r[C.obsv])))) { cont.testes = (cont.testes || 0) + 1; continue; }
+      if (C.cad >= 0) { const g = String(r[C.cad] || ''); if (g > ger) ger = g; }
+      if (sim(r[C.inat])) { cont.inativas++; continue; }
+      const mv = /MENSAL VENCIDA/.test(norm(r[C.obs]));
+      if (sim(r[C.exp]) && !mv) { cont.expurgadas++; continue; }
+      const venc = (sim(r[C.exp]) && mv) || (C.baixa >= 0 && sim(r[C.baixa])) ? 1 : 0;
+      if (venc) cont.vencidas++;
+      ocorrencias.push({ nome: txt(r[C.nome]), tipo: txt(r[C.grupo]), oc: txt(r[C.tipo]), data: d, peso: venc ? 0 : peso(r[C.peso]), venc, cliente: /SDPO/i.test(txt(r[C.cli])) ? 'SDPO' : 'DPO' });
+    }
+    const m = ger.match(/^(\d{4})[\/-](\d{2})[\/-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+    const gerado = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])) : new Date();
+    return { tipo: 'historico', arquivo: nomeArquivo, rotulo: 'Histórico de ocorrências', amb: null, gerado, condutores: [], ocorrencias, ignorados: [], cont };
   }
 
   // ---------------------------------------------------------------- carga no banco
@@ -132,12 +169,13 @@
   async function analisar(lidos, idx) {
     // devolve o plano (o que entra, o que é ignorado e avisos) sem gravar nada
     idx = idx || indiceVazio();
-    const arq = [...lidos].sort((a, b) => a.gerado - b.gerado);
+    const hist = lidos.filter(f => f.tipo === 'historico');
+    const arq = lidos.filter(f => f.tipo !== 'historico').sort((a, b) => a.gerado - b.gerado);
     let sdpoDesde = idx.sdpoDesde ? new Date(idx.sdpoDesde) : null;
     for (const f of arq) if (f.amb === 'SDPO' && (!sdpoDesde || f.gerado < sdpoDesde)) sdpoDesde = f.gerado;
     const ult = Object.assign({}, idx.ult);
     const conhecidas = new Set([...(idx.filiais.DPO || []), ...(idx.filiais.SDPO || [])].map(norm));
-    const plano = [];
+    const plano = hist.map(f => ({ f, historico: true, preSplit: false, cobre: ['DPO', 'SDPO'], velho: false, novas: [] }));
     for (const f of arq) {
       // base DPO de um dia anterior à primeira base SDPO ainda tinha todos os condutores juntos
       const preSplit = !f.amb || (f.amb === 'DPO' && sdpoDesde && iso(f.gerado) < iso(sdpoDesde));
@@ -192,7 +230,57 @@
     const ambDoNome = new Map();
     const resumo = [];
 
+    // histórico completo de ocorrências: substitui todas as ocorrências do período que ele cobre (DPO e SDPO)
+    const mi = mk => +mk.slice(0, 4) * 12 + +mk.slice(5, 7);
+    async function aplicarHistorico(f) {
+      log('Processando histórico de ocorrências ' + f.arquivo + '…');
+      const mapa = new Map();
+      const por = (nome, mes, amb, filial, forte) => { const k = norm(nome); if (!mapa.has(k)) mapa.set(k, new Map()); const m = mapa.get(k); if (forte || !m.has(mes)) m.set(mes, { amb, filial }); };
+      for (const mk in idx.meses) for (const p of idx.meses[mk]) { const d = await ler('meses', mk + '__' + p); if (d) d.dados.forEach(r => por(r[1], mk, d.amb, d.filial, false)); }
+      for (const p in idx.atual) { const d = await ler('atual', p); if (d) d.dados.forEach(c => por(c.n, d.gerado.slice(0, 7), d.amb, d.filial, false)); }
+      for (const m in idx.oc) for (const p of idx.oc[m]) { const d = await ler('ocorr', m + '__' + p); if (d && d.filial !== 'Sem filial') d.dados.nomes.forEach(nm => por(nm, m, d.amb, d.filial, true)); }
+      const onde = (nome, mes) => {
+        const m = mapa.get(norm(nome)); if (!m) return null; if (m.has(mes)) return m.get(mes);
+        let best = null, bd = 1e9; for (const [k, v] of m) { const dd = Math.abs(mi(k) - mi(mes)); if (dd < bd) { bd = dd; best = v; } } return best;
+      };
+      let migr = 0; const sem = new Set(); let semN = 0;
+      for (const o of f.ocorrencias) {
+        const w = onde(o.nome, o.data.slice(0, 7));
+        o.filial = w ? w.filial : 'Sem filial'; if (!w) { semN++; sem.add(o.nome); }
+        if (o.cliente === 'SDPO') o.amb = 'SDPO';
+        else if (w && w.amb === 'SDPO') { o.amb = 'SDPO'; if (!o.venc) { o.venc = 1; o.peso = 0; } migr++; } // estava no DPO e foi para o SDPO
+        else o.amb = 'DPO';
+      }
+      const datas = f.ocorrencias.map(o => o.data).sort(); if (!datas.length) { log('Nenhuma ocorrência válida no arquivo.'); return; }
+      const ini = datas[0], fim = datas[datas.length - 1];
+      for (const m of mesesEntre(mesDe(ini), mesDe(fim))) {
+        const partes = new Map();
+        for (const p of (idx.oc[m] || [])) {
+          const d = await ler('ocorr', m + '__' + p); if (!d) continue; const nomes = d.dados.nomes;
+          partes.set(p, { amb: d.amb, filial: d.filial, l: d.dados.rows.filter(r => r[3] < ini || r[3] > fim).map(r => ({ nome: nomes[r[0]], tipo: r[1], oc: r[2], data: r[3], peso: r[4], venc: r[5] })) });
+        }
+        for (const o of f.ocorrencias) { if (mesDe(o.data) !== m) continue; const p = partId(o.amb, o.filial); if (!partes.has(p)) partes.set(p, { amb: o.amb, filial: o.filial, l: [] }); partes.get(p).l.push(o); }
+        const lista = new Set();
+        for (const [p, { amb, filial, l }] of partes) {
+          if (!l.length) { gravar('ocorr', m + '__' + p, null); continue; }
+          const nomes = [...new Set(l.map(o => o.nome))]; const ni = new Map(nomes.map((n, i) => [n, i]));
+          l.sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
+          gravar('ocorr', m + '__' + p, { amb, filial, mes: m, dados: { nomes, rows: l.map(o => [ni.get(o.nome), o.tipo, o.oc, o.data, Math.round(o.peso * 10000) / 10000, o.venc]) } });
+          lista.add(p);
+        }
+        if (lista.size) idx.oc[m] = [...lista].sort(); else delete idx.oc[m];
+      }
+      idx.sdpoVencAte = '0000-00'; // a próxima base SDPO revisa as vencidas de todo o histórico
+      idx.historicoOc = { arquivo: f.arquivo, ini, fim, quando: new Date().toISOString() };
+      log('  ' + f.ocorrencias.length + ' ocorrências de ' + dBRs(ini) + ' a ' + dBRs(fim) + ' (ignoradas: ' + f.cont.inativas + ' inativadas, ' + f.cont.expurgadas + ' expurgadas).');
+      log('  ' + migr + ' ocorrências de condutores que foram do DPO para o SDPO marcadas como vencidas.');
+      if (semN) log('  ' + semN + ' ocorrências de ' + sem.size + ' condutor(es) que o painel não conhece ficaram como "Sem filial": ' + [...sem].slice(0, 8).join(', ') + (sem.size > 8 ? '…' : ''));
+      resumo.push({ arquivo: f.arquivo, amb: 'DPO + SDPO', mes: '', condutores: '', ocorrencias: f.ocorrencias.length, periodo: ini + ' a ' + fim, gerado: f.gerado.toISOString() });
+    }
+    const dBRs = x => x.slice(8, 10) + '/' + x.slice(5, 7) + '/' + x.slice(0, 4);
+
     for (const passo of plano) {
+      if (passo.historico) { await aplicarHistorico(passo.f); continue; }
       const { f, preSplit, cobre } = passo;
       if (passo.velho && !opts.reconstruir) { resumo.push({ arquivo: f.arquivo, ignorado: 'já carregado ou mais antigo que a base atual' }); log('Ignorado (mais antigo que a base já carregada): ' + f.arquivo); continue; }
       log('Processando ' + f.arquivo + ' (' + (preSplit ? 'base sem separação DPO/SDPO' : f.amb) + ', gerada em ' + f.gerado.toISOString().slice(0, 16).replace('T', ' ') + ')…');
@@ -268,6 +356,22 @@
             lista.add(p);
           }
           if (lista.size) idx.oc[m] = [...lista].sort(); else delete idx.oc[m];
+        }
+        // SDPO: no Frota Legal as ocorrências de meses já fechados viram "mensal vencida" (peso 0).
+        // O que a base atual ainda traz fica como o Frota Legal mostra; o que ficou só no histórico (antes do início
+        // do período da base) e ainda estava ativo passa a vencida — inclui quem estava em DPO e foi para o SDPO.
+        if (A === 'SDPO') {
+          const mIni = mesDe(ini), reab = mesAnterior(mIni);
+          let desde = idx.sdpoVencAte || '0000-00'; if (reab < desde) desde = reab;
+          for (const m of Object.keys(idx.oc).filter(x => x > desde && x <= mIni).sort()) {
+            for (const p of idx.oc[m].filter(x => x.startsWith('SDPO__'))) {
+              const d = await ler('ocorr', m + '__' + p); if (!d) continue;
+              let mudou = false;
+              d.dados.rows.forEach(r => { if (r[3] < ini && (!r[5] || r[4])) { r[5] = 1; r[4] = 0; mudou = true; } });
+              if (mudou) gravar('ocorr', m + '__' + p, { amb: d.amb, filial: d.filial, mes: d.mes || m, dados: d.dados });
+            }
+          }
+          idx.sdpoVencAte = reab;
         }
         idx.ult[A] = geradoIso;
         resumo.push({ arquivo: f.arquivo, amb: A, mes: mk, condutores: conds.length, ocorrencias: ocA.length, periodo: ini + ' a ' + fimReal, gerado: geradoIso });
